@@ -1,0 +1,204 @@
+Phân Tích Lỗ Hổng Bảo Mật & Lỗi Logic
+1. Lỗ hổng bảo mật nghiêm trọng
+
+Hardcode API Credentials (Secret Key Leakage): Khóa bí mật (sk-lf-...) và public key bị gán tĩnh trong class LangfuseConfig. Khi mã nguồn được commit lên Git/VCS, khóa này có thể bị lộ ra ngoài, cho phép kẻ xấu can thiệp hoặc truy cập trái phép toàn bộ telemetry dữ liệu của ngân hàng.
+
+Rò rỉ thông tin định danh cá nhân (PII Exposure): Tên người dùng (user), số tài khoản đích (toAccount), và số tiền giao dịch (amount) được ghi thẳng dạng plain-text vào trường input và output của trace. Điều này vi phạm trực tiếp các tiêu chuẩn tuân thủ ngành tài chính (PCI-DSS, GDPR, quy định bảo vệ dữ liệu cá nhân của NHNN) khi lưu trữ telemetry.
+
+2. Lỗi kiến trúc & logic LLMOps
+
+Thiếu định danh truy vết (userId, sessionId, metadata): Không gán trường userId và sessionId vào trace object khiến hệ thống không thể lọc, gom nhóm các lượt tương tác của cùng một phiên giao dịch hoặc phân tích hành vi của từng khách hàng trên Langfuse Dashboard.
+
+Trỏ sai môi trường Self-Host: Code cấu hình mặc định trỏ về [https://cloud.langfuse.com](https://cloud.langfuse.com) thay vì trỏ đến endpoint Self-Host nội bộ của RikkeiPay.
+
+Field Injection (@Autowired trên field): Khó viết Unit Test (mocking) và vi phạm best practice của Spring Framework; nên chuyển sang Constructor Injection.
+
+Sử dụng System.out.println: Không kiểm soát được log level và thread safety, làm giảm hiệu năng hệ thống.
+
+File Cấu Hình application.yml
+YAML
+spring:
+  application:
+    name: rikkeipay-assistant
+
+langfuse:
+  public-key: ${LANGFUSE_PUBLIC_KEY:pk-lf-default-placeholder}
+  secret-key: ${LANGFUSE_SECRET_KEY:sk-lf-default-placeholder}
+  host: ${LANGFUSE_HOST:http://localhost:3000} # Endpoint Self-Host nội bộ
+Mã Nguồn Java Sau Khi Refactor
+1. Class quản lý thuộc tính cấu hình: LangfuseProperties.java
+
+Java
+package com.rikkeipay.config;
+
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.context.annotation.Configuration;
+
+@Configuration
+@ConfigurationProperties(prefix = "langfuse")
+public class LangfuseProperties {
+
+    private String publicKey;
+    private String secretKey;
+    private String host;
+
+    public String getPublicKey() {
+        return publicKey;
+    }
+
+    public void setPublicKey(String publicKey) {
+        this.publicKey = publicKey;
+    }
+
+    public String getSecretKey() {
+        return secretKey;
+    }
+
+    public void setSecretKey(String secretKey) {
+        this.secretKey = secretKey;
+    }
+
+    public String getHost() {
+        return host;
+    }
+
+    public void setHost(String host) {
+        this.host = host;
+    }
+}
+2. Class cấu hình Bean: LangfuseConfig.java
+
+Java
+package com.rikkeipay.config;
+
+import io.langfuse.client.LangfuseClient;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+@Configuration
+public class LangfuseConfig {
+
+    private final LangfuseProperties langfuseProperties;
+
+    public LangfuseConfig(LangfuseProperties langfuseProperties) {
+        this.langfuseProperties = langfuseProperties;
+    }
+
+    @Bean
+    public LangfuseClient langfuseClient() {
+        return new LangfuseClient(
+            langfuseProperties.getPublicKey(),
+            langfuseProperties.getSecretKey(),
+            langfuseProperties.getHost()
+        );
+    }
+}
+3. Utility che giấu thông tin nhạy cảm: PiiMaskingUtils.java
+
+Java
+package com.rikkeipay.util;
+
+public final class PiiMaskingUtils {
+
+    private PiiMaskingUtils() {}
+
+    /**
+     * Che số tài khoản: 123456789 -> 123****89
+     */
+    public static String maskAccountNumber(String accountNumber) {
+        if (accountNumber == null || accountNumber.length() <= 4) {
+            return "****";
+        }
+        int visibleStart = 3;
+        int visibleEnd = 2;
+        int maskLength = accountNumber.length() - visibleStart - visibleEnd;
+        if (maskLength <= 0) {
+            return "****";
+        }
+        return accountNumber.substring(0, visibleStart) 
+                + "*".repeat(maskLength) 
+                + accountNumber.substring(accountNumber.length() - visibleEnd);
+    }
+
+    /**
+     * Che tên người dùng: Nguyen Van A -> N***n V*n A
+     */
+    public static String maskName(String fullName) {
+        if (fullName == null || fullName.trim().isEmpty()) {
+            return "***";
+        }
+        String[] parts = fullName.trim().split("\\s+");
+        StringBuilder masked = new StringBuilder();
+        for (String part : parts) {
+            if (part.length() <= 2) {
+                masked.append(part.charAt(0)).append("* ");
+            } else {
+                masked.append(part.charAt(0))
+                      .append("*".repeat(part.length() - 2))
+                      .append(part.charAt(part.length() - 1))
+                      .append(" ");
+            }
+        }
+        return masked.toString().trim();
+    }
+}
+4. Service xử lý giao dịch: TransferService.java
+
+Java
+package com.rikkeipay.service;
+
+import com.rikkeipay.util.PiiMaskingUtils;
+import io.langfuse.client.LangfuseClient;
+import io.langfuse.client.model.Trace;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+
+import java.util.HashMap;
+import java.util.Map;
+
+@Service
+public class TransferService {
+
+    private static final Logger log = LoggerFactory.getLogger(TransferService.class);
+
+    private final LangfuseClient langfuseClient;
+
+    // Sử dụng Constructor Injection
+    public TransferService(LangfuseClient langfuseClient) {
+        this.langfuseClient = langfuseClient;
+    }
+
+    public void processTransfer(String userId, String sessionId, String userFullName, String toAccount, double amount) {
+        // Thực hiện Data Masking (PII Protection)
+        String maskedUser = PiiMaskingUtils.maskName(userFullName);
+        String maskedAccount = PiiMaskingUtils.maskAccountNumber(toAccount);
+
+        // Metadata bổ sung an toàn cho việc lọc trên Dashboard
+        Map<String, Object> metadata = new HashMap<>();
+        metadata.put("service", "transfer-service");
+        metadata.put("currency", "VND");
+
+        // Khởi tạo Trace với đầy đủ Session ID, User ID và Input đã che giấu PII
+        Trace trace = langfuseClient.trace(new Trace()
+            .name("bank-transfer-execution")
+            .userId(userId)
+            .sessionId(sessionId)
+            .metadata(metadata)
+            .input(String.format("Transfer request initiated for user %s to account %s", maskedUser, maskedAccount))
+        );
+
+        log.info("Processing transfer for userId: {}, sessionId: {}", userId, sessionId);
+
+        try {
+            // Logic xử lý chuyển tiền nghiệp vụ (Core Banking Engine call...)
+            
+            // Cập nhật trace output thành công (đã che PII)
+            trace.output(String.format("Transfer successfully executed to account %s", maskedAccount));
+        } catch (Exception e) {
+            log.error("Transfer failed for session: {}", sessionId, e);
+            trace.output("Transfer failed: " + e.getMessage());
+            throw e;
+        }
+    }
+}
